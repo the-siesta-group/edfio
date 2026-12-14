@@ -784,6 +784,10 @@ class _Base(Generic[_Signal]):
         For EDF+ files, subsecond starttimes specified via an annotations signal are
         removed.
 
+        Annotation texts and signal header fields (e.g., `transducer_type`,
+        `prefiltering`, and `reserved`) are not modified and may still contain
+        identifying information.
+
         Optionally, parts of the original information can be preserved by setting the
         corresponding parameters to True (see below).
 
