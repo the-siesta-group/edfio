@@ -89,8 +89,12 @@ def _create_annotations_signal(
     for i, start in enumerate(data_record_starts):
         end = start + data_record_duration
         tals: list[_EdfTAL] = []
+        record = b""
         if with_timestamps:
-            tals.append(_EdfTAL(start + subsecond_offset, None, [""]))
+            record = (
+                _encode_annotation_onset(start + subsecond_offset).encode()
+                + b"\x14\x14\x00"
+            )
         while annotations and (
             annotations[-1].onset < end or i == num_data_records - 1
         ):
@@ -102,10 +106,20 @@ def _create_annotations_signal(
                     [ann.text],
                 )
             )
-        data_records.append(_EdfAnnotationsDataRecord(tals).to_bytes())
+        if tals or not with_timestamps:
+            record += _EdfAnnotationsDataRecord(tals).to_bytes()
+        data_records.append(record)
     return _data_records_to_annotations_signal(
         data_records, signal_class, data_record_duration
     )
+
+
+def _pack_annotation_records(
+    data_records: list[bytes], bytes_per_sample: int
+) -> tuple[int, npt.NDArray[np.uint8]]:
+    maxlen = max(map(len, data_records))
+    maxlen = math.ceil(maxlen / bytes_per_sample) * bytes_per_sample
+    return maxlen, np.asarray(data_records, dtype=f"S{maxlen}").view(np.uint8)
 
 
 def _data_records_to_annotations_signal(
@@ -114,9 +128,7 @@ def _data_records_to_annotations_signal(
     data_record_duration: float,
 ) -> _Signal:
     bytes_per_sample = signal_class._bytes_per_sample
-    maxlen = max(len(data_record) for data_record in data_records)
-    maxlen = math.ceil(maxlen / bytes_per_sample) * bytes_per_sample
-    raw = b"".join(dr.ljust(maxlen, b"\x00") for dr in data_records)
+    maxlen, raw = _pack_annotation_records(data_records, bytes_per_sample)
     divisor = data_record_duration if data_record_duration else 1
     signal = signal_class(
         np.arange(1.0),  # placeholder signal, as argument `data` is non-optional
@@ -125,7 +137,7 @@ def _data_records_to_annotations_signal(
     )
     signal._label = f"{signal_class._fmt} Annotations ".encode()
     signal._set_samples_per_data_record(maxlen // bytes_per_sample)
-    signal._digital = np.frombuffer(raw, dtype=np.uint8).copy()  # type: ignore[assignment]
+    signal._digital = raw  # type: ignore[assignment]
     return signal  # type: ignore[return-value]
 
 
@@ -143,6 +155,13 @@ class _EdfTAL:
         return f"{timing}\x14{texts_joined}\x14".encode()
 
 
+def _parse_tals(raw: bytes) -> list[tuple[str, str, str]]:
+    matches: list[tuple[str, str, str]] = _ANNOTATIONS_PATTERN.findall(raw.decode())
+    if not matches and raw.replace(b"\x00", b""):
+        raise ValueError(f"No valid annotations found in {raw!r}")
+    return matches
+
+
 @dataclass
 class _EdfAnnotationsDataRecord:
     tals: list[_EdfTAL]
@@ -153,10 +172,7 @@ class _EdfAnnotationsDataRecord:
     @classmethod
     def from_bytes(cls, raw: bytes) -> _EdfAnnotationsDataRecord:
         tals: list[_EdfTAL] = []
-        matches: list[tuple[str, str, str]] = _ANNOTATIONS_PATTERN.findall(raw.decode())
-        if not matches and raw.replace(b"\x00", b""):
-            raise ValueError(f"No valid annotations found in {raw!r}")
-        for onset, duration, texts in matches:
+        for onset, duration, texts in _parse_tals(raw):
             tals.append(
                 _EdfTAL(
                     float(onset),
@@ -183,7 +199,7 @@ class _EdfAnnotationsDataRecord:
 
 def _get_data_record_onset(data_record: npt.NDArray[np.uint8]) -> decimal.Decimal:
     raw = data_record.tobytes()
-    matches = _ANNOTATIONS_PATTERN.findall(raw.decode())
-    if not matches:
+    match = _ANNOTATIONS_PATTERN.search(raw.decode())
+    if not match:
         raise ValueError(f"No valid annotations found in {raw!r}")
-    return decimal.Decimal(matches[0][0])
+    return decimal.Decimal(match[1])
