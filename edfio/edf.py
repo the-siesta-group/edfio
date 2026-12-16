@@ -11,6 +11,7 @@ import warnings
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
+from itertools import groupby
 from math import ceil, floor
 from pathlib import Path
 from typing import ClassVar, Generic, Literal, TypeVar, Union
@@ -208,18 +209,34 @@ class _Base(Generic[_Signal]):
         | tempfile.SpooledTemporaryFile[bytes],
         *,
         lazy_load_data: bool,
+        simd: bool,
     ) -> None:
         lens = [signal.samples_per_data_record for signal in self._signals]
         datarecord_len = sum(lens)
         truncated = False
-        # TODO: Someday maybe we can memmap BDF files, but for now let's just read all
-        # https://stackoverflow.com/questions/12080279/how-do-i-create-a-numpy-dtype-that-includes-24-bit-integers
-        if self._signal_class is BdfSignal:
+        bdf = self._signal_class is BdfSignal
+        if bdf and simd:
+            if isinstance(file, Path):
+                file = np.memmap(file, dtype=np.uint8, mode="r").data
+            # Each 32-bit word starts one byte early. The signed shift discards that byte.
+            if isinstance(file, memoryview):
+                packed = file[self.bytes_in_header_record - 1 :]
+            else:
+                packed = memoryview(b"\0" + file.read())
+            actual_records, remainder = divmod(len(packed) - 1, datarecord_len * 3)
+            truncated = bool(remainder)
+            datarecords: np.ndarray = np.ndarray(
+                (actual_records, datarecord_len),
+                dtype="<i4",
+                buffer=packed,
+                strides=(datarecord_len * 3, 3),
+            )
+        elif bdf:
             if isinstance(file, Path):
                 remaining_bytes = file.stat().st_size - self.bytes_in_header_record
                 data_bytes = file.read_bytes()[self.bytes_in_header_record :]
             elif isinstance(file, memoryview):
-                data_bytes = file
+                data_bytes = file[self.bytes_in_header_record :]
                 remaining_bytes = len(data_bytes)
             else:
                 data_bytes = file.read()
@@ -238,10 +255,11 @@ class _Base(Generic[_Signal]):
             datarecords[datarecords >= (1 << 23)] -= 1 << 24
             datarecords = datarecords.reshape(actual_records, datarecord_len)
         elif isinstance(file, memoryview):
+            file = file[self.bytes_in_header_record :]
             actual_records = len(file) // (datarecord_len * 2)
             if actual_records * datarecord_len * 2 < len(file):
                 truncated = True
-            datarecords = np.frombuffer(  # type: ignore[assignment]
+            datarecords = np.frombuffer(
                 file, dtype=np.int16, count=actual_records * datarecord_len
             ).reshape(actual_records, datarecord_len)
         elif not isinstance(file, Path):
@@ -276,18 +294,37 @@ class _Base(Generic[_Signal]):
                 f"records, but file contains {actual_records} records. Updating header."
             )
             self._set_num_data_records(actual_records)
-        ends = np.cumsum(lens)
-        starts = ends - lens
-
-        for signal, start, end in zip(self._signals, starts, ends):
-            if lazy_load_data:
-                signal._lazy_loader = LazyLoader(datarecords, start, end)  # type: ignore[type-var, assignment]
-            elif signal.label == "BDF Annotations":
-                digital = datarecords[:, start:end].flatten()
-                digital = digital.view(np.uint8).reshape(-1, 4)[:, :3].flatten()
-                signal._digital = digital  # type: ignore[assignment]
-            else:
-                signal._digital = datarecords[:, start:end].flatten()  # type: ignore[assignment]
+        if simd and not lazy_load_data:
+            start = 0
+            for width, group in groupby(
+                self._signals, key=lambda s: s.samples_per_data_record
+            ):
+                signals = tuple(group)
+                end = start + width * len(signals)
+                records = datarecords[:, start:end].reshape(
+                    actual_records, len(signals), width
+                )
+                source = np.asarray(records).swapaxes(0, 1)
+                channels = np.empty_like(source, order="C")
+                for i in range(0, actual_records, 64):
+                    block = slice(i, i + 64)
+                    if bdf:
+                        np.right_shift(source[:, block], 8, out=channels[:, block])
+                    else:
+                        np.copyto(channels[:, block], source[:, block])
+                for signal, channel in zip(signals, channels):
+                    signal._digital = channel.ravel()
+                start = end
+        else:
+            ends = np.cumsum(lens)
+            for signal, start, end in zip(self._signals, ends - lens, ends):
+                if lazy_load_data:
+                    signal._lazy_loader = LazyLoader(datarecords, start, end)
+                else:
+                    signal._digital = datarecords[:, start:end].flatten()
+        if bdf:
+            for signal in self._annotation_signals:
+                signal._digital = signal.digital.reshape(-1, 4)[:, :3].flatten()
 
     def _read_header(
         self,
@@ -438,7 +475,7 @@ class _Base(Generic[_Signal]):
             data_record.tofile(target)
         elif isinstance(target, io.BytesIO):
             target.write(header_record)
-            target.write(data_record.tobytes())
+            target.write(data_record.data)
         else:
             with target.expanduser().open("wb") as file:
                 file.write(header_record)
@@ -1342,6 +1379,7 @@ def _read_file(
     lazy_load_data: bool,
     header_encoding: str,
     class_: type[_T],
+    simd: bool = False,
 ) -> _T:
     if lazy_load_data and (
         class_ is Bdf or not isinstance(file, (Path, str, bytes, bytearray, memoryview))
@@ -1356,20 +1394,15 @@ def _read_file(
 
     rec = object.__new__(class_)
     if isinstance(file, (bytes, bytearray, memoryview)):
-        # Wrap in BytesIO for the tiny header read (cheap, no copy), then pass
-        # the data portion to `_load_data` as a memoryview into the original
-        # bytes-like object — `np.frombuffer` consumes it zero-copy.
-        header_reader = io.BytesIO(file)
-        rec._read_header(header_reader, header_encoding)
-        data = memoryview(file)[rec.bytes_in_header_record :]
-        rec._load_data(data, lazy_load_data=lazy_load_data)
+        rec._read_header(io.BytesIO(file), header_encoding)
+        file = memoryview(file)
     elif isinstance(file, Path):
-        with file.expanduser().open("rb") as f:
+        file = file.expanduser()
+        with file.open("rb") as f:
             rec._read_header(f, header_encoding)
-        rec._load_data(file, lazy_load_data=lazy_load_data)
     else:
         rec._read_header(file, header_encoding)
-        rec._load_data(file, lazy_load_data=lazy_load_data)
+    rec._load_data(file, lazy_load_data=lazy_load_data, simd=simd)
     return rec
 
 
@@ -1385,6 +1418,7 @@ def read_edf(
     lazy_load_data: bool | Literal["auto"] = "auto",
     *,
     header_encoding: str = "ascii",
+    simd: bool = False,
 ) -> Edf:
     """
     Read an EDF file into an :class:`Edf` object.
@@ -1405,6 +1439,8 @@ def read_edf(
         format.
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
+    simd : bool, default: False
+        Batch equal-rate signals using NumPy. Selects eager loading in `"auto"` mode.
 
     Returns
     -------
@@ -1412,11 +1448,14 @@ def read_edf(
         The resulting :class:`Edf` object.
     """
     if lazy_load_data == "auto":
-        lazy_load_data = isinstance(edf_file, (Path, str, bytes, bytearray, memoryview))
+        lazy_load_data = not simd and isinstance(
+            edf_file, (Path, str, bytes, bytearray, memoryview)
+        )
     return _read_file(
         edf_file,
         lazy_load_data=lazy_load_data,
         header_encoding=header_encoding,
+        simd=simd,
         class_=Edf,
     )
 
@@ -1432,6 +1471,7 @@ def read_bdf(
     | tempfile.SpooledTemporaryFile[bytes],
     *,
     header_encoding: str = "ascii",
+    simd: bool = False,
 ) -> Bdf:
     """
     Read a BDF file into a :class:`Bdf` object.
@@ -1444,6 +1484,8 @@ def read_bdf(
         The file location (path object or string) or file-like object to read from.
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
+    simd : bool, default: False
+        Use NumPy's SIMD kernels to decode 24-bit samples where available.
 
     Returns
     -------
@@ -1454,5 +1496,6 @@ def read_bdf(
         bdf_file,
         lazy_load_data=False,
         header_encoding=header_encoding,
+        simd=simd,
         class_=Bdf,
     )
