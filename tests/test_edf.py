@@ -245,6 +245,19 @@ def test_data_record_duration_does_not_exactly_divide_signal_duration(
         Edf(signals, data_record_duration=data_record_duration)
 
 
+@pytest.mark.parametrize("annotations", [None, [EdfAnnotation(1, None, "test")]])
+def test_read_simd(tmp_file, annotations):
+    data = np.tile([-1.0, 0.0, 1.0], 65)
+    signals = [EdfSignal(data, 3), EdfSignal(-data, 3)]
+    raw = Edf(signals, annotations=annotations).to_bytes()
+    tmp_file.write_bytes(raw)
+    for source in (raw, tmp_file, io.BytesIO(raw)):
+        loaded = read_edf(source, simd=True)
+        for actual, expected in zip(loaded.signals, signals):
+            np.testing.assert_array_equal(actual.digital, expected.digital)
+        assert loaded.to_bytes() == raw
+
+
 def test_read_write_roundtrip(tmp_file: Path):
     edf = read_edf(EDF_FILE)
     edf.write(tmp_file)
