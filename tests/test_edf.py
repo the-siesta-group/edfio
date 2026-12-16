@@ -6,7 +6,9 @@ import json
 import tempfile
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -23,7 +25,10 @@ from edfio import (
     read_edf,
 )
 from edfio.edf import _calc_age_in_years, _calculate_num_data_records
-from edfio.edf_annotations import _create_annotations_signal
+from edfio.edf_annotations import (
+    _create_annotations_signal,
+    _data_records_to_annotations_signal,
+)
 from edfio.edf_signal import _FloatRange
 from tests import TEST_DATA_DIR
 from tests.conftest import _Context
@@ -245,6 +250,109 @@ def test_data_record_duration_does_not_exactly_divide_signal_duration(
         Edf(signals, data_record_duration=data_record_duration)
 
 
+@pytest.mark.parametrize("annotations", [None, [EdfAnnotation(1, None, "test")]])
+def test_read_simd(tmp_file, annotations):
+    data = np.tile([-1.0, 0.0, 1.0], 65)
+    signals = [EdfSignal(data, 3), EdfSignal(-data, 3)]
+    raw = Edf(signals, annotations=annotations).to_bytes()
+    tmp_file.write_bytes(raw)
+    for source in (raw, tmp_file, io.BytesIO(raw)):
+        loaded = read_edf(source, simd=True)
+        for actual, expected in zip(loaded.signals, signals):
+            np.testing.assert_array_equal(actual.digital, expected.digital)
+        assert loaded.to_bytes() == raw
+
+
+def test_large_simd_roundtrip(tmp_file, monkeypatch):
+    rng = np.random.default_rng(123)
+    signals = []
+    for width in (3, 257, 257, 257, 257, 17):
+        samples = rng.integers(
+            _Context.digital_range[0],
+            _Context.digital_range[1] + 1,
+            4201 * width,
+            dtype=EdfSignal._digital_dtype,
+        )
+        signals.append(
+            EdfSignal.from_digital(samples, width, physical_range=(-3.5, 7.25))
+        )
+    raw = Edf(signals, annotations=[EdfAnnotation(1, None, "event")]).to_bytes()
+    tmp_file.write_bytes(raw)
+    loaded = read_edf(tmp_file, simd=True)
+    actual = [s.data for s in loaded.signals]
+    monkeypatch.setattr("edfio.edf._native", None)
+    monkeypatch.setattr("edfio.edf_signal._native", None)
+    for sig, original, physical in zip(loaded.signals, signals, actual):
+        np.testing.assert_array_equal(sig.digital, original.digital)
+        assert physical.tobytes() == original.data.tobytes()
+        assert not physical.flags.writeable
+    assert loaded.to_bytes() == raw
+
+
+@pytest.mark.edf
+@pytest.mark.parametrize("widths", [(4, 7, 7, 13), (64,) * 256])
+def test_edf_out(tmp_file, monkeypatch, widths):
+    import edfio.edf as module
+
+    raw = Edf(
+        [EdfSignal(np.arange(20 * w), w) for w in widths],
+        annotations=[EdfAnnotation(1, None, "event")],
+    ).to_bytes()
+    tmp_file.write_bytes(raw)
+    buf = np.full(len(raw) // 2, -1, dtype=np.int16)
+    rec = read_edf(tmp_file, simd=True, out=buf)
+    assert rec.to_bytes() == raw
+    assert all(np.shares_memory(buf, s.digital) for s in rec.signals)
+    assert buf[-1] == -1
+
+    buf.fill(-1)
+    monkeypatch.setattr(module, "_MIN_PREADV_BYTES", 0)
+    assert read_edf(tmp_file, simd=True, out=buf).to_bytes() == raw
+
+    def read_into(fd, offset, out, widths):
+        out[:] = buf[: out.size]
+        return True
+
+    monkeypatch.setattr(module, "_native", SimpleNamespace(read_edf=read_into))
+    assert read_edf(tmp_file, simd=True).to_bytes() == raw
+    with pytest.raises(ValueError, match="requires"):
+        read_edf(tmp_file, out=buf)
+    with pytest.raises(ValueError, match="too small"):
+        read_edf(tmp_file, simd=True, out=np.empty(1, dtype=np.int16))
+    with pytest.raises(ValueError, match="writable"):
+        read_edf(tmp_file, simd=True, out=buf[::2])
+
+
+def test_large_signal_conversion(monkeypatch):
+    samples = np.arange(16385, dtype=np.float64) - 8192.5
+    samples.setflags(write=False)
+    bounds = (-16384, 16383)
+
+    def convert(data):
+        return EdfSignal(data, 256, physical_range=bounds, digital_range=bounds).digital
+
+    expected = np.rint(samples).astype(EdfSignal._digital_dtype)
+    np.testing.assert_array_equal(convert(samples), expected)
+    refused = Mock(return_value=False)
+    monkeypatch.setattr("edfio.edf_signal._native", SimpleNamespace(convert=refused))
+    np.testing.assert_array_equal(convert(samples), expected)
+    np.testing.assert_array_equal(convert(samples[::2]), expected[::2])
+    np.testing.assert_array_equal(convert(samples.astype(np.float32)), expected)
+    refused.assert_called_once()
+
+
+@pytest.mark.bdf
+def test_bdf_packed_samples():
+    values = np.array([-8388608, -1, 0, 0x123456, 8388607, -2], dtype=np.int32)
+    signal = BdfSignal.from_digital(values, 3)
+    bdf = Bdf([signal])
+    expected = b"".join(int(v).to_bytes(3, "little", signed=True) for v in values)
+    assert bdf.to_bytes()[bdf.bytes_in_header_record :] == expected
+    assert signal.data.dtype == np.float64
+    assert not signal.data.flags.writeable
+    np.testing.assert_array_equal(signal.data, values)
+
+
 def test_read_write_roundtrip(tmp_file: Path):
     edf = read_edf(EDF_FILE)
     edf.write(tmp_file)
@@ -339,8 +447,25 @@ def test_edf_get_signal_ambiguous_label():
             EdfSignal(np.arange(10), 1, label=label),
         ]
     )
-    with pytest.raises(ValueError, match="Ambiguous label"):
+    with pytest.raises(ValueError, match=r"Ambiguous label .* indices \[0, 1\]"):
         edf.get_signal(label)
+
+
+def test_annotations_sharing_timekeeping_onset():
+    signal = _data_records_to_annotations_signal(
+        [b"+0.125\x14\x14A\x14B\x14\x00"], EdfSignal, 1
+    )
+    edf = Edf([EdfSignal(np.arange(2), 2), signal])
+    assert edf.annotations == (EdfAnnotation(0, None, "A"), EdfAnnotation(0, None, "B"))
+    with pytest.raises(ValueError, match="No signal with label"):
+        edf.get_signal(signal.label)
+
+
+def test_readonly_samples_round_to_even():
+    data = np.array([0.5, 1.5, 2.5, 3.5])
+    data.setflags(write=False)
+    signal = EdfSignal(data, 1, physical_range=(0, 4), digital_range=(-2, 2))
+    np.testing.assert_array_equal(signal.digital, [-2, 0, 0, 2])
 
 
 @pytest.mark.parametrize(
@@ -510,8 +635,15 @@ def test_read_edf_bytes():
     assert read_edf(EDF_FILE.read_bytes()).num_signals == 7
 
 
-def test_read_edf_bytes_io():
-    assert read_edf(io.BytesIO(EDF_FILE.read_bytes())).num_signals == 7
+@pytest.mark.parametrize("prefix", [b"", b"prefix"])
+def test_read_edf_bytes_io(prefix):
+    raw = EDF_FILE.read_bytes()
+    stream = io.BytesIO(prefix + raw)
+    stream.seek(len(prefix))
+    edf = read_edf(stream)
+    assert stream.tell() == len(prefix) + len(raw)
+    stream.close()
+    assert edf.to_bytes() == read_edf(raw).to_bytes()
 
 
 def test_read_edf_spooled_temporary_file():
@@ -1079,6 +1211,13 @@ def test_append_signals_raises_error_for_signals_incompatible_with_the_data_reco
         edf.append_signals([EdfSignal(np.arange(length), sampling_frequency)])
 
 
+def test_record_duration_with_repeated_fractional_rates():
+    rates = (4, 0.5, 0.5, 1 / 3, 1 / 3)
+    edf = Edf([EdfSignal(np.arange(round(12 * rate)), rate) for rate in rates])
+    assert edf.data_record_duration == 6
+    assert read_edf(edf.to_bytes()).num_data_records == 2
+
+
 def test_update_data_record_duration():
     edf = Edf([EdfSignal(np.arange(100), 10)])
     edf.update_data_record_duration(0.1)
@@ -1375,6 +1514,50 @@ def test_lazy_load_bytes_like(wrap):
     comparison_edf = read_edf(EDF_FILE)
     for signal, comparison_signal in zip(edf.signals, comparison_edf.signals):
         np.testing.assert_array_equal(signal.data, comparison_signal.data)
+
+
+@pytest.mark.edf
+def test_starttime_keeps_annotations_lazy():
+    edf = read_edf(memoryview(SUBSECOND_TEST_FILE.read_bytes()))
+    assert edf.starttime == datetime.time(4, 5, 56, 394531)
+    assert edf._timekeeping_signal._digital is None
+
+
+@pytest.mark.edf
+def test_lazy_write(tmp_file):
+    raw = SUBSECOND_TEST_FILE.read_bytes()
+    edf = read_edf(raw)
+    assert edf.to_bytes() == raw
+    edf.write(tmp_file)
+    assert all(s._digital is None for s in edf._signals)
+    assert tmp_file.read_bytes() == raw
+    read_edf(tmp_file).write(tmp_file)
+    assert tmp_file.read_bytes() == raw
+
+
+@pytest.mark.edf
+def test_lazy_write_after_changes():
+    raw = Edf(
+        [EdfSignal(np.arange(4) + i, 1, physical_range=(0, 5)) for i in range(2)]
+    ).to_bytes()
+    edf = read_edf(raw)
+    edf.signals[1].digital[0] = 42
+    assert read_edf(edf.to_bytes()).signals[1].digital[0] == 42
+    reversed_edf = Edf(read_edf(raw).signals[::-1])
+    np.testing.assert_array_equal(
+        read_edf(reversed_edf.to_bytes()).signals[0].digital,
+        read_edf(raw).signals[1].digital,
+    )
+
+
+@pytest.mark.edf
+def test_lazy_loader_released_after_updates():
+    edf = read_edf(EDF_FILE)
+    signal = edf.signals[0]
+    signal.update_data(signal.get_data_slice(0, edf.duration))
+    assert signal._lazy_loader is None
+    edf.slice_between_seconds(0, 30)
+    assert all(s._lazy_loader is None for s in edf.signals)
 
 
 @pytest.mark.edf

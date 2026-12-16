@@ -29,7 +29,9 @@ classifiers = [
 dynamic = ["version"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["edfio"]
+only-include = ["edfio", "hatch_build.py", "native.c"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
 
 [dependency-groups]
 dev = [

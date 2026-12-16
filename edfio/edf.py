@@ -11,6 +11,7 @@ import warnings
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
+from itertools import groupby
 from math import ceil, floor
 from pathlib import Path
 from typing import ClassVar, Generic, Literal, TypeVar, Union
@@ -34,6 +35,8 @@ from edfio.edf_annotations import (
     _create_annotations_signal,
     _EdfAnnotationsDataRecord,
     _get_data_record_onset,
+    _pack_annotation_records,
+    _parse_tals,
 )
 from edfio.edf_header import (
     AnonymizedDateError,
@@ -41,13 +44,18 @@ from edfio.edf_header import (
     Recording,
     _encode_edfplus_date,
 )
-from edfio.edf_signal import BdfSignal, EdfSignal
+from edfio.edf_signal import BdfSignal, EdfSignal, _native
 
 if sys.version_info < (3, 11):  # pragma: no cover
     from typing_extensions import Self
 else:  # pragma: no cover
     from typing import Self
 
+
+_MIN_BDF_BYTES = 256 * 1024
+_MIN_PREADV_BYTES = 128 * 1024 * 1024
+_MIN_EDF_BYTES = 8 * 1024 * 1024
+_MIN_NATIVE_WIDTH = 16
 
 _Signal = TypeVar("_Signal", bound=Union[EdfSignal, BdfSignal])
 
@@ -143,11 +151,13 @@ class _Base(Generic[_Signal]):
         self._header_encoding = "ascii"
 
     def __repr__(self) -> str:
-        signals_text = f"{len(self.signals)} signal"
-        if len(self.signals) != 1:
+        num_signals = self.num_signals
+        num_annotations = len(self.annotations)
+        signals_text = f"{num_signals} signal"
+        if num_signals != 1:
             signals_text += "s"
-        annotations_text = f"{len(self.annotations)} annotation"
-        if len(self.annotations) != 1:
+        annotations_text = f"{num_annotations} annotation"
+        if num_annotations != 1:
             annotations_text += "s"
         return f"<{self.__class__.__name__} {signals_text} {annotations_text}>"
 
@@ -208,64 +218,52 @@ class _Base(Generic[_Signal]):
         | tempfile.SpooledTemporaryFile[bytes],
         *,
         lazy_load_data: bool,
+        simd: bool,
+        out: np.ndarray | None = None,
     ) -> None:
         lens = [signal.samples_per_data_record for signal in self._signals]
         datarecord_len = sum(lens)
-        truncated = False
-        # TODO: Someday maybe we can memmap BDF files, but for now let's just read all
-        # https://stackoverflow.com/questions/12080279/how-do-i-create-a-numpy-dtype-that-includes-24-bit-integers
-        if self._signal_class is BdfSignal:
+        bdf = self._signal_class is BdfSignal
+        if type(file) is io.BytesIO:
+            data_offset = file.tell()
+            file.seek(0, io.SEEK_END)
+            file = memoryview(file.getvalue())
+        elif isinstance(file, (Path, memoryview)):
+            data_offset = self.bytes_in_header_record
+        if bdf:
             if isinstance(file, Path):
-                remaining_bytes = file.stat().st_size - self.bytes_in_header_record
-                data_bytes = file.read_bytes()[self.bytes_in_header_record :]
-            elif isinstance(file, memoryview):
-                data_bytes = file
-                remaining_bytes = len(data_bytes)
+                file = np.memmap(file, dtype=np.uint8, mode="r").data
+            # Each 32-bit word starts one byte early. The signed shift discards that byte.
+            if isinstance(file, memoryview):
+                packed = file[data_offset - 1 :]
             else:
-                data_bytes = file.read()
-                remaining_bytes = len(data_bytes)
-            actual_records = remaining_bytes // (datarecord_len * 3)
-            if actual_records * datarecord_len * 3 < remaining_bytes:
-                truncated = True
-            datarecords = np.frombuffer(
-                data_bytes, dtype=np.uint8, count=3 * actual_records * datarecord_len
+                packed = memoryview(b"\0" + file.read())
+            actual_records, remainder = divmod(len(packed) - 1, datarecord_len * 3)
+            datarecords: np.ndarray = np.ndarray(
+                (actual_records, datarecord_len),
+                dtype="<i4",
+                buffer=packed,
+                strides=(datarecord_len * 3, 3),
             )
-            datarecords = datarecords.reshape(-1, 3).astype(np.int32)
-            datarecords = (
-                datarecords[:, 0] + (datarecords[:, 1] << 8) + (datarecords[:, 2] << 16)
-            )
-            # 24th bit determines the sign
-            datarecords[datarecords >= (1 << 23)] -= 1 << 24
-            datarecords = datarecords.reshape(actual_records, datarecord_len)
-        elif isinstance(file, memoryview):
-            actual_records = len(file) // (datarecord_len * 2)
-            if actual_records * datarecord_len * 2 < len(file):
-                truncated = True
-            datarecords = np.frombuffer(  # type: ignore[assignment]
-                file, dtype=np.int16, count=actual_records * datarecord_len
-            ).reshape(actual_records, datarecord_len)
         elif not isinstance(file, Path):
-            data_bytes = file.read()
-            actual_records = len(data_bytes) // (datarecord_len * 2)
-            if actual_records * datarecord_len * 2 < len(data_bytes):
-                truncated = True
+            data_bytes = (
+                file[data_offset:] if isinstance(file, memoryview) else file.read()
+            )
+            actual_records, remainder = divmod(len(data_bytes), datarecord_len * 2)
             datarecords = np.frombuffer(
                 data_bytes, dtype=np.int16, count=actual_records * datarecord_len
-            )
-            datarecords = datarecords.reshape(actual_records, datarecord_len)
+            ).reshape(actual_records, datarecord_len)
         else:
-            remaining_bytes = file.stat().st_size - self.bytes_in_header_record
-            actual_records = remaining_bytes // (datarecord_len * 2)
-            if actual_records * datarecord_len * 2 < remaining_bytes:
-                truncated = True
+            remaining_bytes = file.stat().st_size - data_offset
+            actual_records, remainder = divmod(remaining_bytes, datarecord_len * 2)
             datarecords = np.memmap(
                 file,
                 dtype=np.int16,
                 mode="r",
-                offset=self.bytes_in_header_record,
+                offset=data_offset,
                 shape=(actual_records, datarecord_len),
             )
-        if truncated:
+        if remainder:
             warnings.warn(
                 f"Incomplete data record at the end of the {self._fmt} file. "
                 "Data was truncated."
@@ -276,30 +274,100 @@ class _Base(Generic[_Signal]):
                 f"records, but file contains {actual_records} records. Updating header."
             )
             self._set_num_data_records(actual_records)
-        ends = np.cumsum(lens)
-        starts = ends - lens
-
-        for signal, start, end in zip(self._signals, starts, ends):
-            if lazy_load_data:
-                signal._lazy_loader = LazyLoader(datarecords, start, end)  # type: ignore[type-var, assignment]
-            elif signal.label == "BDF Annotations":
-                digital = datarecords[:, start:end].flatten()
-                digital = digital.view(np.uint8).reshape(-1, 4)[:, :3].flatten()
-                signal._digital = digital  # type: ignore[assignment]
-            else:
-                signal._digital = datarecords[:, start:end].flatten()  # type: ignore[assignment]
+        if simd and not lazy_load_data:
+            if out is not None and out.size < datarecords.size:
+                raise ValueError("out is too small for the EDF data records")
+            if (
+                _native is not None
+                and hasattr(_native, "read_edf")
+                and isinstance(file, Path)
+                and not bdf
+                and datarecords.nbytes >= _MIN_PREADV_BYTES
+            ):
+                if out is None:
+                    out = np.empty(datarecords.size, dtype=np.int16)
+                with file.open("rb") as f:
+                    loaded = _native.read_edf(
+                        f.fileno(), data_offset, out[: datarecords.size], lens
+                    )
+                if loaded:
+                    pos = 0
+                    for signal, size in zip(self._signals, lens):
+                        stop = pos + actual_records * size
+                        signal._digital = out[pos:stop]
+                        pos = stop
+                    return
+            start = 0
+            for width, group in groupby(
+                self._signals, key=lambda s: s.samples_per_data_record
+            ):
+                signals = tuple(group)
+                end = start + width * len(signals)
+                records = datarecords[:, start:end].reshape(
+                    actual_records, len(signals), width
+                )
+                source = np.asarray(records).swapaxes(0, 1)
+                if out is None:
+                    channels = np.empty_like(source, order="C")
+                else:
+                    channels = out[
+                        start * actual_records : end * actual_records
+                    ].reshape(source.shape)
+                if not (
+                    _native is not None
+                    and channels.nbytes >= (_MIN_BDF_BYTES if bdf else _MIN_EDF_BYTES)
+                    and width >= _MIN_NATIVE_WIDTH
+                    and _native.read_group(
+                        packed[1 : 1 + 3 * datarecord_len * actual_records]
+                        if bdf
+                        else datarecords,
+                        channels,
+                        start * (3 if bdf else 2),
+                    )
+                ):
+                    for i in range(0, actual_records, 64):
+                        block = slice(i, i + 64)
+                        if bdf:
+                            np.right_shift(source[:, block], 8, out=channels[:, block])
+                        else:
+                            np.copyto(channels[:, block], source[:, block])
+                for signal, channel in zip(signals, channels):
+                    signal._digital = channel.ravel()
+                start = end
+        else:
+            ends = np.cumsum(lens)
+            for signal, start, end in zip(self._signals, ends - lens, ends):
+                if lazy_load_data:
+                    signal._lazy_loader = LazyLoader(datarecords, start, end)
+                elif bdf:
+                    signal._digital = np.right_shift(
+                        datarecords[:, start:end], 8, order="C"
+                    ).ravel()
+                else:
+                    signal._digital = datarecords[:, start:end].flatten()
+        if bdf:
+            for signal in self._annotation_signals:
+                signal._digital = signal.digital.reshape(-1, 4)[:, :3].flatten()
 
     def _read_header(
         self,
-        buffer: io.BufferedReader | io.BytesIO | tempfile.SpooledTemporaryFile[bytes],
+        buffer: io.BufferedReader
+        | io.BytesIO
+        | tempfile.SpooledTemporaryFile[bytes]
+        | memoryview,
         header_encoding: str,
     ) -> None:
         self._header_encoding = header_encoding
+        fixed = io.BytesIO(buffer[:256]) if isinstance(buffer, memoryview) else buffer
         for header_name, length in Edf._header_fields:
-            setattr(self, "_" + header_name, buffer.read(length))
-        self._signals = self._parse_signal_headers(
-            buffer.read(256 * self._total_num_signals), header_encoding
+            setattr(self, "_" + header_name, fixed.read(length))
+        size = 256 * self._total_num_signals
+        headers = (
+            buffer[256 : 256 + size].tobytes()
+            if isinstance(buffer, memoryview)
+            else buffer.read(size)
         )
+        self._signals = self._parse_signal_headers(headers, header_encoding)
 
     @property
     def signals(self) -> tuple[_Signal, ...]:
@@ -356,24 +424,25 @@ class _Base(Generic[_Signal]):
         raw_signal_headers: bytes,
         header_encoding: str,
     ) -> tuple[_Signal, ...]:
+        num_signals = self._total_num_signals
+        duration = self.data_record_duration
         raw_headers_split: dict[str, list[bytes]] = {}
         start = 0
         for header_name, length in EdfSignal._header_fields:
-            end = start + length * self._total_num_signals
+            end = start + length * num_signals
             raw_header = raw_signal_headers[start:end]
             raw_headers_split[header_name] = [
                 raw_header[i : length + i] for i in range(0, len(raw_header), length)
             ]
             start = end
         signals: list[_Signal] = []
-        for i in range(self._total_num_signals):
+        for i in range(num_signals):
             raw_signal_header = {
                 key: raw_headers_split[key][i] for key in raw_headers_split
             }
             try:
                 sampling_frequency = (
-                    int(raw_signal_header["samples_per_data_record"])
-                    / self.data_record_duration
+                    int(raw_signal_header["samples_per_data_record"]) / duration
                 )
             except ZeroDivisionError:
                 if (
@@ -407,8 +476,11 @@ class _Base(Generic[_Signal]):
             )
         else:
             num_data_records = self.num_data_records
+        lens = []
         for signal in self._signals:
-            signal._set_samples_per_data_record(signal._num_samples // num_data_records)
+            samples = signal._num_samples // num_data_records
+            signal._set_samples_per_data_record(samples)
+            lens.append(samples * signal._bytes_per_sample)
         header_records = []
         for header_name, _ in Edf._header_fields:
             header_records.append(getattr(self, "_" + header_name))
@@ -417,30 +489,56 @@ class _Base(Generic[_Signal]):
                 header_records.append(getattr(signal, "_" + header_name))
         header_record = b"".join(header_records)
 
-        lens = [s.samples_per_data_record * s._bytes_per_sample for s in self._signals]
         ends = np.cumsum(lens)
         starts = ends - lens
-        data_record = np.empty((num_data_records, sum(lens)), dtype=np.uint8)
-        for signal, start, end in zip(self._signals, starts, ends):
-            if self._signal_class is EdfSignal or signal.label == "BDF Annotations":
+        if isinstance(target, (str, Path)):
+            target = Path(target).expanduser()
+        loader = self._signals[0]._lazy_loader if self._signals else None
+        if (
+            loader is not None
+            and (
+                isinstance(target, io.BytesIO)
+                or (isinstance(target, Path) and not target.exists())
+            )
+            and loader.buffer.shape == (num_data_records, sum(lens) // 2)
+            and all(
+                s._digital is None
+                and s._lazy_loader is not None
+                and s._lazy_loader.buffer is loader.buffer
+                and s._lazy_loader.start_sample * 2 == start
+                and s._lazy_loader.end_sample * 2 == end
+                for s, start, end in zip(self._signals, starts, ends)
+            )
+        ):
+            data_record = loader.buffer.view(np.uint8)
+        else:
+            # Release the mapping before overwriting a possible source file.
+            loader = None
+            data_record = np.empty((num_data_records, sum(lens)), dtype=np.uint8)
+            for signal, start, end in zip(self._signals, starts, ends):
                 data = signal.digital.view(np.uint8).reshape(num_data_records, -1)
-            else:
-                data = (
-                    signal.digital.view(np.uint8)
-                    .reshape(-1, 4)[:, :3]
-                    .reshape(num_data_records, -1)
-                )
-            data_record[:, start:end] = data
-        if isinstance(target, str):
-            target = Path(target)
+                if self._signal_class is EdfSignal or signal.label == "BDF Annotations":
+                    data_record[:, start:end] = data
+                elif not (
+                    _native is not None
+                    and data.nbytes >= _MIN_BDF_BYTES
+                    and data.shape[1] >= 4 * _MIN_NATIVE_WIDTH
+                    and data.flags.c_contiguous
+                    and _native.write_channel(
+                        data, data_record, num_data_records, int(start)
+                    )
+                ):
+                    # Pack the low three bytes of each int32 directly into the record.
+                    for i in range(3):
+                        data_record[:, start + i : end : 3] = data[:, i::4]
         if isinstance(target, io.BufferedWriter):
             target.write(header_record)
             data_record.tofile(target)
         elif isinstance(target, io.BytesIO):
             target.write(header_record)
-            target.write(data_record.tobytes())
+            target.write(data_record.data)
         else:
-            with target.expanduser().open("wb") as file:
+            with target.open("wb") as file:
                 file.write(header_record)
                 data_record.tofile(file)
 
@@ -473,15 +571,17 @@ class _Base(Generic[_Signal]):
         EdfSignal
             The signal corresponding to the given label.
         """
-        count = self.labels.count(label)
-        if count == 0:
+        matches = [
+            s for s in self._signals if s.label == label and not s._is_annotation_signal
+        ]
+        if not matches:
             raise ValueError(
                 f"No signal with label {label!r}, possible options: {self.labels}"
             )
-        if count > 1:
+        if len(matches) > 1:
             indices = [i for i, l in enumerate(self.labels) if l == label]
             raise ValueError(f"Ambiguous label {label!r} identifies indices {indices}")
-        return self.signals[self.labels.index(label)]
+        return matches[0]
 
     @property
     def patient(self) -> Patient:
@@ -556,8 +656,12 @@ class _Base(Generic[_Signal]):
     @property
     def _subsecond_offset(self) -> float:
         try:
-            timekeeping_raw = self._timekeeping_signal.digital.tobytes()
-            first_data_record = timekeeping_raw[: timekeeping_raw.find(b"\x00") + 1]
+            signal = self._timekeeping_signal
+            if signal._lazy_loader is None:
+                raw = signal.digital[: signal._bytes_per_data_record].tobytes()
+            else:
+                raw = signal._lazy_loader.load(0, 1).tobytes()
+            first_data_record = raw[: raw.find(b"\x00") + 1]
             return _EdfAnnotationsDataRecord.from_bytes(first_data_record).tals[0].onset
         except StopIteration:
             return 0
@@ -590,16 +694,15 @@ class _Base(Generic[_Signal]):
                     for tal in ann_dr.tals:
                         tal.onset = round(tal.onset + onset_change, 12)
                     data_records.append(ann_dr.to_bytes())
-                maxlen = max(len(data_record) for data_record in data_records)
-                maxlen = math.ceil(maxlen / bytes_per_sample) * bytes_per_sample
-                raw = b"".join(dr.ljust(maxlen, b"\x00") for dr in data_records)
+                maxlen, raw = _pack_annotation_records(data_records, bytes_per_sample)
+                raw.setflags(write=False)
                 annotation_signal._set_samples_per_data_record(
                     maxlen // bytes_per_sample
                 )
                 annotation_signal._sampling_frequency = (
                     maxlen // bytes_per_sample * self.data_record_duration
                 )
-                annotation_signal._digital = np.frombuffer(raw, dtype=np.uint8)  # type: ignore[assignment]
+                annotation_signal._digital = raw  # type: ignore[assignment]
 
     @property
     def startdatetime(self) -> datetime.datetime:
@@ -725,29 +828,38 @@ class _Base(Generic[_Signal]):
     def _update_record_duration_in_annotation_signals(
         self, data_record_duration: float, num_data_records: int
     ) -> None:
+        timekeeping = next(iter(self._annotation_signals), None)
+        if timekeeping is None:
+            return
+        offset = self._subsecond_offset
         signals = list(self._signals)
         for idx, signal in enumerate(self._signals):
-            if signal not in self._annotation_signals:
+            if not signal._is_annotation_signal:
                 continue
             annotations = []
             for data_record in signal.digital.reshape(
                 (-1, signal._bytes_per_data_record)
             ):
-                annot_dr = _EdfAnnotationsDataRecord.from_bytes(data_record.tobytes())
-                if signal is self._timekeeping_signal:
-                    annotations.extend(annot_dr.annotations[1:])
-                else:
-                    annotations.extend(annot_dr.annotations)
+                skip_timestamp = signal is timekeeping
+                for onset, duration, texts in _parse_tals(data_record.tobytes()):
+                    for text in texts.split("\x14"):
+                        if skip_timestamp:
+                            skip_timestamp = False
+                        else:
+                            annotations.append(
+                                EdfAnnotation(
+                                    float(onset) - offset,
+                                    float(duration) if duration else None,
+                                    text,
+                                )
+                            )
             signals[idx] = _create_annotations_signal(
-                [
-                    EdfAnnotation(a.onset - self._subsecond_offset, a.duration, a.text)
-                    for a in annotations
-                ],
+                annotations,
                 num_data_records=num_data_records,
                 data_record_duration=data_record_duration,
                 signal_class=self._signal_class,
-                with_timestamps=signal is self._timekeeping_signal,
-                subsecond_offset=self._subsecond_offset,
+                with_timestamps=signal is timekeeping,
+                subsecond_offset=offset,
             )
         self._signals = tuple(signals)
 
@@ -759,11 +871,13 @@ class _Base(Generic[_Signal]):
                 physical_pad_value = 0.0
                 if signal.physical_min > 0 or signal.physical_max < 0:
                     physical_pad_value = signal.physical_min
-                signal._set_data(
-                    np.pad(signal.data, (0, diff), constant_values=physical_pad_value)
-                )
+                pad = signal._to_digital(np.array([physical_pad_value]))[0]
+                padded = np.empty_like(signal.digital, shape=n_samples)
+                padded[:-diff] = signal.digital
+                padded[-diff:] = pad
+                signal._digital = padded
             elif diff < 0:
-                signal._set_data(signal.data[:diff])
+                signal._digital = signal.digital[:diff].copy()
 
     def anonymize(
         self,
@@ -946,6 +1060,7 @@ class _Base(Generic[_Signal]):
             The end of the time region in seconds. If not provided, the end of the recording is used.
         """
         annotations: list[EdfAnnotation] = []
+        subsecond_offset = self._subsecond_offset
         start_second_defined = start_second is not None
         stop_second_defined = stop_second is not None
         start_second = start_second or 0
@@ -965,23 +1080,21 @@ class _Base(Generic[_Signal]):
             for data_record in digital_slice.reshape(
                 (-1, signal._bytes_per_data_record)
             ):
-                annot_dr = _EdfAnnotationsDataRecord.from_bytes(data_record.tobytes())
-                if i == 0:
-                    # from https://www.edfplus.info/specs/edfplus.html#timekeeping:
-                    # The first annotation of the first 'EDF Annotations' signal in each
-                    # data record is empty, but its timestamp specifies how many seconds
-                    # after the file startdate/time that data record starts.
-                    annotations.extend(annot_dr.annotations[1:])
-                else:
-                    annotations.extend(annot_dr.annotations)
-        subsecond_offset = self._subsecond_offset
-        annotations = [
-            EdfAnnotation(
-                round(ann.onset - subsecond_offset, 12), ann.duration, ann.text
-            )
-            for ann in annotations
-        ]
-        annotations = sorted(annotations)
+                # Only the first text in the first annotation channel is timekeeping.
+                skip_timestamp = i == 0
+                for onset, duration, texts in _parse_tals(data_record.tobytes()):
+                    for text in texts.split("\x14"):
+                        if skip_timestamp:
+                            skip_timestamp = False
+                            continue
+                        annotations.append(
+                            EdfAnnotation(
+                                round(float(onset) - subsecond_offset, 12),
+                                float(duration) if duration else None,
+                                text,
+                            )
+                        )
+        annotations.sort()
         if start_second_defined:
             while annotations and annotations[0].onset < start_second:
                 annotations.pop(0)
@@ -1069,8 +1182,7 @@ class _Base(Generic[_Signal]):
         """
         stream = io.BytesIO()
         self.write(stream)
-        stream.seek(0)
-        return stream.read()
+        return stream.getvalue()
 
     def slice_between_seconds(
         self,
@@ -1115,6 +1227,7 @@ class _Base(Generic[_Signal]):
                 )
             else:
                 signal._digital = signal.get_digital_slice(start, stop)
+                signal._lazy_loader = None
                 signals.append(signal)
         self._set_signals(signals)
         self._shift_startdatetime(int(start))
@@ -1143,17 +1256,21 @@ class _Base(Generic[_Signal]):
         keep_all_annotations : bool, default: False
             If set to `True`, annotations outside the selected time interval are kept.
         """
+        annotations = self.annotations
+        start = self._get_annotation_by_text(start_text, annotations).onset
+        stop = self._get_annotation_by_text(stop_text, annotations).onset
+        del annotations
         self.slice_between_seconds(
-            self._get_annotation_by_text(start_text).onset,
-            self._get_annotation_by_text(stop_text).onset,
+            start,
+            stop,
             keep_all_annotations=keep_all_annotations,
         )
 
-    def _get_annotation_by_text(self, text: str) -> EdfAnnotation:
-        matches = []
-        for annotation in self.annotations:
-            if annotation.text == text:
-                matches.append(annotation)
+    @staticmethod
+    def _get_annotation_by_text(
+        text: str, annotations: Iterable[EdfAnnotation]
+    ) -> EdfAnnotation:
+        matches = [a for a in annotations if a.text == text]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -1212,16 +1329,20 @@ class _Base(Generic[_Signal]):
         is_timekeeping_signal = signal == self._timekeeping_signal
         annotations: list[EdfAnnotation] = []
         for data_record in signal.digital.reshape((-1, signal._bytes_per_data_record)):
-            annot_dr = _EdfAnnotationsDataRecord.from_bytes(data_record.tobytes())
-            if is_timekeeping_signal:
-                annotations.extend(annot_dr.annotations[1:])
-            else:
-                annotations.extend(annot_dr.annotations)
-        annotations = [
-            EdfAnnotation(round(a.onset - start, 12), a.duration, a.text)
-            for a in annotations
-            if keep_all_annotations or start <= a.onset < stop
-        ]
+            skip_timestamp = is_timekeeping_signal
+            for onset, duration, texts in _parse_tals(data_record.tobytes()):
+                onset_seconds = float(onset)
+                for text in texts.split("\x14"):
+                    if skip_timestamp:
+                        skip_timestamp = False
+                    elif keep_all_annotations or start <= onset_seconds < stop:
+                        annotations.append(
+                            EdfAnnotation(
+                                round(onset_seconds - start, 12),
+                                float(duration) if duration else None,
+                                text,
+                            )
+                        )
         return _create_annotations_signal(
             annotations,
             num_data_records=self.num_data_records,
@@ -1322,8 +1443,16 @@ def _calculate_num_data_records(
 
 
 def _calculate_data_record_duration(signals: Sequence[_Signal]) -> float:
-    fs = (Fraction(s.sampling_frequency).limit_denominator(99999999) for s in signals)
-    return math.lcm(*(fs_.denominator for fs_ in fs))
+    if len(signals) == 1:
+        rate = signals[0].sampling_frequency
+        return Fraction(rate).limit_denominator(99999999).denominator
+    rates = {s.sampling_frequency for s in signals}
+    denominators = (
+        Fraction(rate).limit_denominator(99999999).denominator
+        for rate in rates
+        if rate != int(rate)
+    )
+    return math.lcm(*denominators)
 
 
 _T = TypeVar("_T", bound=Union[Edf, Bdf])
@@ -1342,6 +1471,8 @@ def _read_file(
     lazy_load_data: bool,
     header_encoding: str,
     class_: type[_T],
+    simd: bool = False,
+    out: np.ndarray | None = None,
 ) -> _T:
     if lazy_load_data and (
         class_ is Bdf or not isinstance(file, (Path, str, bytes, bytearray, memoryview))
@@ -1356,20 +1487,15 @@ def _read_file(
 
     rec = object.__new__(class_)
     if isinstance(file, (bytes, bytearray, memoryview)):
-        # Wrap in BytesIO for the tiny header read (cheap, no copy), then pass
-        # the data portion to `_load_data` as a memoryview into the original
-        # bytes-like object — `np.frombuffer` consumes it zero-copy.
-        header_reader = io.BytesIO(file)
-        rec._read_header(header_reader, header_encoding)
-        data = memoryview(file)[rec.bytes_in_header_record :]
-        rec._load_data(data, lazy_load_data=lazy_load_data)
+        file = memoryview(file).cast("B")
+        rec._read_header(file, header_encoding)
     elif isinstance(file, Path):
-        with file.expanduser().open("rb") as f:
+        file = file.expanduser()
+        with file.open("rb") as f:
             rec._read_header(f, header_encoding)
-        rec._load_data(file, lazy_load_data=lazy_load_data)
     else:
         rec._read_header(file, header_encoding)
-        rec._load_data(file, lazy_load_data=lazy_load_data)
+    rec._load_data(file, lazy_load_data=lazy_load_data, simd=simd, out=out)
     return rec
 
 
@@ -1385,6 +1511,8 @@ def read_edf(
     lazy_load_data: bool | Literal["auto"] = "auto",
     *,
     header_encoding: str = "ascii",
+    simd: bool = False,
+    out: np.ndarray | None = None,
 ) -> Edf:
     """
     Read an EDF file into an :class:`Edf` object.
@@ -1405,6 +1533,13 @@ def read_edf(
         format.
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
+    simd : bool, default: False
+        Batch equal-rate signals, using the optional native reader when available.
+        Selects eager loading in `"auto"` mode.
+    out : numpy.ndarray, optional
+        Reusable 1D int16 array for eager path reads with `simd=True`. Allocate
+        `np.empty(path.stat().st_size // 2, dtype=np.int16)` once. Signals share
+        this array, so reusing it overwrites data from earlier reads.
 
     Returns
     -------
@@ -1412,11 +1547,27 @@ def read_edf(
         The resulting :class:`Edf` object.
     """
     if lazy_load_data == "auto":
-        lazy_load_data = isinstance(edf_file, (Path, str, bytes, bytearray, memoryview))
+        lazy_load_data = not simd and isinstance(
+            edf_file, (Path, str, bytes, bytearray, memoryview)
+        )
+    if out is not None:
+        if not simd or lazy_load_data or not isinstance(edf_file, (Path, str)):
+            raise ValueError("out requires an eager EDF path read with simd=True")
+        if (
+            type(out) is not np.ndarray
+            or out.dtype != np.int16
+            or out.ndim != 1
+            or not out.flags.writeable
+            or not out.flags.c_contiguous
+            or not out.flags.owndata
+        ):
+            raise ValueError("out must be a writable 1D int16 array owning its data")
     return _read_file(
         edf_file,
+        out=out,
         lazy_load_data=lazy_load_data,
         header_encoding=header_encoding,
+        simd=simd,
         class_=Edf,
     )
 
@@ -1432,6 +1583,7 @@ def read_bdf(
     | tempfile.SpooledTemporaryFile[bytes],
     *,
     header_encoding: str = "ascii",
+    simd: bool = False,
 ) -> Bdf:
     """
     Read a BDF file into a :class:`Bdf` object.
@@ -1444,6 +1596,8 @@ def read_bdf(
         The file location (path object or string) or file-like object to read from.
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
+    simd : bool, default: False
+        Batch 24-bit decoding, using the optional native reader when available.
 
     Returns
     -------
@@ -1454,5 +1608,6 @@ def read_bdf(
         bdf_file,
         lazy_load_data=False,
         header_encoding=header_encoding,
+        simd=simd,
         class_=Bdf,
     )

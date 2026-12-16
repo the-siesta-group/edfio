@@ -21,7 +21,7 @@ It requires Python>=3.9 and NumPy>=1.22 and is available on PyPI:
 - Fail late on read: Non-compliant header fields only raise an exception when the corresponding property is accessed.
 - Fail early on write: Trying to create a new non-compliant EDF file raises an exception.
 - Object-oriented design and type annotations for IDE autocompletion
-- Pure Python implementation and 100% test coverage to simplify contributions
+- Pure Python by default, with optional native acceleration
 
 
 ## Features
@@ -33,6 +33,16 @@ It requires Python>=3.9 and NumPy>=1.22 and is available on PyPI:
 - Anonymize recordings
 - BDF file ([BioSemi](https://www.biosemi.com/faq/file_format.htm)) support
 
+
+## Optional native acceleration
+
+From a source checkout on macOS or Linux with a C compiler and Python headers, run
+`EDFIO_NATIVE=1 python -m pip install --no-cache-dir .`. On ARM64 and AVX2 x86-64,
+`read_edf(..., simd=True)` and `read_bdf(..., simd=True)` use up to eight threads for
+large eager reads. On Linux, EDF paths of 128 MiB or more can use up to 32 threads
+to read records in parallel. Lazy EDF reads stay lazy. This build also accelerates
+BDF packing and conversion between digital and physical samples. Small or unsupported
+inputs use NumPy.
 
 ## Known limitations
 - Discontiguous files (EDF+D) are treated as contiguous ones.
