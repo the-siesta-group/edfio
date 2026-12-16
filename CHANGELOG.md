@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Add optional native acceleration for EDF and BDF I/O and signal conversion, and reusable output arrays for `read_edf` ([#124](https://github.com/the-siesta-group/edfio/pull/124))
 - Add optional SIMD-accelerated data loading to `read_edf` and `read_bdf` ([#122](https://github.com/the-siesta-group/edfio/pull/122))
 
 ### Changed
