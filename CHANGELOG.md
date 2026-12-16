@@ -5,6 +5,9 @@
 ### Added
 - Add optional SIMD-accelerated data loading to `read_edf` and `read_bdf` ([#122](https://github.com/the-siesta-group/edfio/pull/122))
 
+### Changed
+- Speed up default BDF loading, EDF and BDF stream reads, and annotation processing while reducing memory use ([#123](https://github.com/the-siesta-group/edfio/pull/123))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
