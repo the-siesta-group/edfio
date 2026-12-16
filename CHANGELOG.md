@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- Add optional SIMD-accelerated data loading to `read_edf` and `read_bdf` ([#122](https://github.com/the-siesta-group/edfio/pull/122))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
