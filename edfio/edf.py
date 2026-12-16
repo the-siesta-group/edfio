@@ -44,13 +44,18 @@ from edfio.edf_header import (
     Recording,
     _encode_edfplus_date,
 )
-from edfio.edf_signal import BdfSignal, EdfSignal
+from edfio.edf_signal import BdfSignal, EdfSignal, _native
 
 if sys.version_info < (3, 11):  # pragma: no cover
     from typing_extensions import Self
 else:  # pragma: no cover
     from typing import Self
 
+
+_MIN_BDF_BYTES = 256 * 1024
+_MIN_PREADV_BYTES = 128 * 1024 * 1024
+_MIN_EDF_BYTES = 8 * 1024 * 1024
+_MIN_NATIVE_WIDTH = 16
 
 _Signal = TypeVar("_Signal", bound=Union[EdfSignal, BdfSignal])
 
@@ -214,6 +219,7 @@ class _Base(Generic[_Signal]):
         *,
         lazy_load_data: bool,
         simd: bool,
+        out: np.ndarray | None = None,
     ) -> None:
         lens = [signal.samples_per_data_record for signal in self._signals]
         datarecord_len = sum(lens)
@@ -269,6 +275,28 @@ class _Base(Generic[_Signal]):
             )
             self._set_num_data_records(actual_records)
         if simd and not lazy_load_data:
+            if out is not None and out.size < datarecords.size:
+                raise ValueError("out is too small for the EDF data records")
+            if (
+                _native is not None
+                and hasattr(_native, "read_edf")
+                and isinstance(file, Path)
+                and not bdf
+                and datarecords.nbytes >= _MIN_PREADV_BYTES
+            ):
+                if out is None:
+                    out = np.empty(datarecords.size, dtype=np.int16)
+                with file.open("rb") as f:
+                    loaded = _native.read_edf(
+                        f.fileno(), data_offset, out[: datarecords.size], lens
+                    )
+                if loaded:
+                    pos = 0
+                    for signal, size in zip(self._signals, lens):
+                        stop = pos + actual_records * size
+                        signal._digital = out[pos:stop]
+                        pos = stop
+                    return
             start = 0
             for width, group in groupby(
                 self._signals, key=lambda s: s.samples_per_data_record
@@ -279,13 +307,30 @@ class _Base(Generic[_Signal]):
                     actual_records, len(signals), width
                 )
                 source = np.asarray(records).swapaxes(0, 1)
-                channels = np.empty_like(source, order="C")
-                for i in range(0, actual_records, 64):
-                    block = slice(i, i + 64)
-                    if bdf:
-                        np.right_shift(source[:, block], 8, out=channels[:, block])
-                    else:
-                        np.copyto(channels[:, block], source[:, block])
+                if out is None:
+                    channels = np.empty_like(source, order="C")
+                else:
+                    channels = out[
+                        start * actual_records : end * actual_records
+                    ].reshape(source.shape)
+                if not (
+                    _native is not None
+                    and channels.nbytes >= (_MIN_BDF_BYTES if bdf else _MIN_EDF_BYTES)
+                    and width >= _MIN_NATIVE_WIDTH
+                    and _native.read_group(
+                        packed[1 : 1 + 3 * datarecord_len * actual_records]
+                        if bdf
+                        else datarecords,
+                        channels,
+                        start * (3 if bdf else 2),
+                    )
+                ):
+                    for i in range(0, actual_records, 64):
+                        block = slice(i, i + 64)
+                        if bdf:
+                            np.right_shift(source[:, block], 8, out=channels[:, block])
+                        else:
+                            np.copyto(channels[:, block], source[:, block])
                 for signal, channel in zip(signals, channels):
                     signal._digital = channel.ravel()
                 start = end
@@ -474,7 +519,15 @@ class _Base(Generic[_Signal]):
                 data = signal.digital.view(np.uint8).reshape(num_data_records, -1)
                 if self._signal_class is EdfSignal or signal.label == "BDF Annotations":
                     data_record[:, start:end] = data
-                else:
+                elif not (
+                    _native is not None
+                    and data.nbytes >= _MIN_BDF_BYTES
+                    and data.shape[1] >= 4 * _MIN_NATIVE_WIDTH
+                    and data.flags.c_contiguous
+                    and _native.write_channel(
+                        data, data_record, num_data_records, int(start)
+                    )
+                ):
                     # Pack the low three bytes of each int32 directly into the record.
                     for i in range(3):
                         data_record[:, start + i : end : 3] = data[:, i::4]
@@ -1419,6 +1472,7 @@ def _read_file(
     header_encoding: str,
     class_: type[_T],
     simd: bool = False,
+    out: np.ndarray | None = None,
 ) -> _T:
     if lazy_load_data and (
         class_ is Bdf or not isinstance(file, (Path, str, bytes, bytearray, memoryview))
@@ -1441,7 +1495,7 @@ def _read_file(
             rec._read_header(f, header_encoding)
     else:
         rec._read_header(file, header_encoding)
-    rec._load_data(file, lazy_load_data=lazy_load_data, simd=simd)
+    rec._load_data(file, lazy_load_data=lazy_load_data, simd=simd, out=out)
     return rec
 
 
@@ -1458,6 +1512,7 @@ def read_edf(
     *,
     header_encoding: str = "ascii",
     simd: bool = False,
+    out: np.ndarray | None = None,
 ) -> Edf:
     """
     Read an EDF file into an :class:`Edf` object.
@@ -1479,7 +1534,12 @@ def read_edf(
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
     simd : bool, default: False
-        Batch equal-rate signals using NumPy. Selects eager loading in `"auto"` mode.
+        Batch equal-rate signals, using the optional native reader when available.
+        Selects eager loading in `"auto"` mode.
+    out : numpy.ndarray, optional
+        Reusable 1D int16 array for eager path reads with `simd=True`. Allocate
+        `np.empty(path.stat().st_size // 2, dtype=np.int16)` once. Signals share
+        this array, so reusing it overwrites data from earlier reads.
 
     Returns
     -------
@@ -1490,8 +1550,21 @@ def read_edf(
         lazy_load_data = not simd and isinstance(
             edf_file, (Path, str, bytes, bytearray, memoryview)
         )
+    if out is not None:
+        if not simd or lazy_load_data or not isinstance(edf_file, (Path, str)):
+            raise ValueError("out requires an eager EDF path read with simd=True")
+        if (
+            type(out) is not np.ndarray
+            or out.dtype != np.int16
+            or out.ndim != 1
+            or not out.flags.writeable
+            or not out.flags.c_contiguous
+            or not out.flags.owndata
+        ):
+            raise ValueError("out must be a writable 1D int16 array owning its data")
     return _read_file(
         edf_file,
+        out=out,
         lazy_load_data=lazy_load_data,
         header_encoding=header_encoding,
         simd=simd,
@@ -1524,7 +1597,7 @@ def read_bdf(
     header_encoding : str, default: "ascii"
         The character encoding to use when reading header fields.
     simd : bool, default: False
-        Use NumPy's SIMD kernels to decode 24-bit samples where available.
+        Batch 24-bit decoding, using the optional native reader when available.
 
     Returns
     -------

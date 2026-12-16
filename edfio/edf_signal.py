@@ -3,6 +3,9 @@ from __future__ import annotations
 import math
 import sys
 import warnings
+from contextlib import suppress
+from importlib import import_module
+from types import ModuleType
 from typing import Any, Callable, ClassVar, Generic, Literal, NamedTuple
 
 import numpy as np
@@ -21,6 +24,32 @@ if sys.version_info < (3, 11):  # pragma: no cover
     from typing_extensions import Self
 else:  # pragma: no cover
     from typing import Self
+
+
+_native: ModuleType | None = None
+with suppress(ImportError):
+    _native = import_module("edfio._native")
+
+_MIN_CONVERT = 8192
+
+
+def _convert_samples(
+    src: npt.NDArray[Any], dtype: type[Any], gain: float, offset: float
+) -> npt.NDArray[Any] | None:
+    if (
+        _native is None
+        or type(src) not in (np.ndarray, np.memmap)
+        or src.size < _MIN_CONVERT
+        or src.ndim != 1
+        or not src.flags.c_contiguous
+        or not src.flags.aligned
+    ):
+        return None
+    digital = dtype is not np.float64
+    if src.dtype not in ((np.float64,) if digital else (np.int16, np.int32)):
+        return None
+    out = np.empty(src.shape, dtype=dtype)
+    return out if _native.convert(src, out, gain, offset, digital) else None
 
 
 _EDF_DEFAULT_RANGE = (-32768, 32767)
@@ -407,7 +436,8 @@ class _BaseSignal(Generic[_DigitalDtype]):
             if gain == 1 and offset == 0:
                 data = np.asarray(digital, dtype=np.float64)
             else:
-                data = (digital + offset) * gain
+                converted = _convert_samples(digital, np.float64, gain, offset)
+                data = (digital + offset) * gain if converted is None else converted
         data.setflags(write=False)
         return data
 
@@ -570,9 +600,12 @@ class _BaseSignal(Generic[_DigitalDtype]):
             self.physical_min,
             self.physical_max,
         )
-        scaled = data / gain - offset
-        np.rint(scaled, out=scaled)
-        return scaled.astype(self._digital_dtype)
+        digital = _convert_samples(data, self._digital_dtype, gain, offset)
+        if digital is None:
+            scaled = data / gain - offset
+            np.rint(scaled, out=scaled)
+            digital = scaled.astype(self._digital_dtype)
+        return digital
 
     @property
     def _num_samples(self) -> int:

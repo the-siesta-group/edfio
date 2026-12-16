@@ -6,7 +6,9 @@ import json
 import tempfile
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -259,6 +261,84 @@ def test_read_simd(tmp_file, annotations):
         for actual, expected in zip(loaded.signals, signals):
             np.testing.assert_array_equal(actual.digital, expected.digital)
         assert loaded.to_bytes() == raw
+
+
+def test_large_simd_roundtrip(tmp_file, monkeypatch):
+    rng = np.random.default_rng(123)
+    signals = []
+    for width in (3, 257, 257, 257, 257, 17):
+        samples = rng.integers(
+            _Context.digital_range[0],
+            _Context.digital_range[1] + 1,
+            4201 * width,
+            dtype=EdfSignal._digital_dtype,
+        )
+        signals.append(
+            EdfSignal.from_digital(samples, width, physical_range=(-3.5, 7.25))
+        )
+    raw = Edf(signals, annotations=[EdfAnnotation(1, None, "event")]).to_bytes()
+    tmp_file.write_bytes(raw)
+    loaded = read_edf(tmp_file, simd=True)
+    actual = [s.data for s in loaded.signals]
+    monkeypatch.setattr("edfio.edf._native", None)
+    monkeypatch.setattr("edfio.edf_signal._native", None)
+    for sig, original, physical in zip(loaded.signals, signals, actual):
+        np.testing.assert_array_equal(sig.digital, original.digital)
+        assert physical.tobytes() == original.data.tobytes()
+        assert not physical.flags.writeable
+    assert loaded.to_bytes() == raw
+
+
+@pytest.mark.edf
+@pytest.mark.parametrize("widths", [(4, 7, 7, 13), (64,) * 256])
+def test_edf_out(tmp_file, monkeypatch, widths):
+    import edfio.edf as module
+
+    raw = Edf(
+        [EdfSignal(np.arange(20 * w), w) for w in widths],
+        annotations=[EdfAnnotation(1, None, "event")],
+    ).to_bytes()
+    tmp_file.write_bytes(raw)
+    buf = np.full(len(raw) // 2, -1, dtype=np.int16)
+    rec = read_edf(tmp_file, simd=True, out=buf)
+    assert rec.to_bytes() == raw
+    assert all(np.shares_memory(buf, s.digital) for s in rec.signals)
+    assert buf[-1] == -1
+
+    buf.fill(-1)
+    monkeypatch.setattr(module, "_MIN_PREADV_BYTES", 0)
+    assert read_edf(tmp_file, simd=True, out=buf).to_bytes() == raw
+
+    def read_into(fd, offset, out, widths):
+        out[:] = buf[: out.size]
+        return True
+
+    monkeypatch.setattr(module, "_native", SimpleNamespace(read_edf=read_into))
+    assert read_edf(tmp_file, simd=True).to_bytes() == raw
+    with pytest.raises(ValueError, match="requires"):
+        read_edf(tmp_file, out=buf)
+    with pytest.raises(ValueError, match="too small"):
+        read_edf(tmp_file, simd=True, out=np.empty(1, dtype=np.int16))
+    with pytest.raises(ValueError, match="writable"):
+        read_edf(tmp_file, simd=True, out=buf[::2])
+
+
+def test_large_signal_conversion(monkeypatch):
+    samples = np.arange(16385, dtype=np.float64) - 8192.5
+    samples.setflags(write=False)
+    bounds = (-16384, 16383)
+
+    def convert(data):
+        return EdfSignal(data, 256, physical_range=bounds, digital_range=bounds).digital
+
+    expected = np.rint(samples).astype(EdfSignal._digital_dtype)
+    np.testing.assert_array_equal(convert(samples), expected)
+    refused = Mock(return_value=False)
+    monkeypatch.setattr("edfio.edf_signal._native", SimpleNamespace(convert=refused))
+    np.testing.assert_array_equal(convert(samples), expected)
+    np.testing.assert_array_equal(convert(samples[::2]), expected[::2])
+    np.testing.assert_array_equal(convert(samples.astype(np.float32)), expected)
+    refused.assert_called_once()
 
 
 @pytest.mark.bdf
