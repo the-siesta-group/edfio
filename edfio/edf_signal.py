@@ -123,7 +123,7 @@ class _BaseSignal(Generic[_DigitalDtype]):
         physical_range = _check_data_range(data, physical_range, "physical")
         self._set_physical_range(physical_range)
         self._set_digital_range(digital_range)
-        self._set_data(data)
+        self._digital = self._to_digital(data)
         self._header_encoding = "ascii"
 
     @classmethod
@@ -404,7 +404,10 @@ class _BaseSignal(Generic[_DigitalDtype]):
         except ValueError:
             data = digital.astype(np.float64)
         else:
-            data = (digital + offset) * gain
+            if gain == 1 and offset == 0:
+                data = np.asarray(digital, dtype=np.float64)
+            else:
+                data = (digital + offset) * gain
         data.setflags(write=False)
         return data
 
@@ -450,10 +453,10 @@ class _BaseSignal(Generic[_DigitalDtype]):
             return self.digital[start_index:end_index]
         if self._lazy_loader is None:
             raise ValueError("Signal data not set")
-        first_data_record = start_index // self.samples_per_data_record
-        last_data_record = (end_index - 1) // self.samples_per_data_record + 1
+        width = self.samples_per_data_record
+        first_data_record, offset_within_first_record = divmod(start_index, width)
+        last_data_record = (end_index - 1) // width + 1
         digital_portion = self._lazy_loader.load(first_data_record, last_data_record)
-        offset_within_first_record = start_index % self.samples_per_data_record
         num_samples = end_index - start_index
         digital_portion = digital_portion[
             offset_within_first_record : offset_within_first_record + num_samples
@@ -514,7 +517,8 @@ class _BaseSignal(Generic[_DigitalDtype]):
         self._set_physical_range(physical_range)
         if sampling_frequency is not None:
             self._sampling_frequency = sampling_frequency
-        self._set_data(data)
+        self._digital = self._to_digital(data)
+        self._lazy_loader = None
 
     def _get_expected_new_length(self, sampling_frequency: float) -> int:
         if sampling_frequency <= 0:
@@ -559,14 +563,16 @@ class _BaseSignal(Generic[_DigitalDtype]):
             _round_float_to_8_characters(physical_range.max, math.ceil)
         )
 
-    def _set_data(self, data: npt.NDArray[np.float64]) -> None:
+    def _to_digital(self, data: npt.NDArray[np.float64]) -> npt.NDArray[_DigitalDtype]:
         gain, offset = _calculate_gain_and_offset(
             self.digital_min,
             self.digital_max,
             self.physical_min,
             self.physical_max,
         )
-        self._digital = np.round(data / gain - offset).astype(self._digital_dtype)
+        scaled = data / gain - offset
+        np.rint(scaled, out=scaled)
+        return scaled.astype(self._digital_dtype)
 
     @property
     def _num_samples(self) -> int:
