@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Keep timekeeping annotations in `Edf.drop_annotations` if the given text is empty ([#127](https://github.com/the-siesta-group/edfio/pull/127))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
