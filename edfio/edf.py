@@ -597,9 +597,9 @@ class _Base(Generic[_Signal]):
                     maxlen // bytes_per_sample
                 )
                 annotation_signal._sampling_frequency = (
-                    maxlen // bytes_per_sample * self.data_record_duration
+                    maxlen // bytes_per_sample / (self.data_record_duration or 1)
                 )
-                annotation_signal._digital = np.frombuffer(raw, dtype=np.uint8)  # type: ignore[assignment]
+                annotation_signal._digital = np.frombuffer(raw, dtype=np.uint8).copy()  # type: ignore[assignment]
 
     @property
     def startdatetime(self) -> datetime.datetime:
