@@ -1096,6 +1096,7 @@ class _Base(Generic[_Signal]):
             If set to `True`, annotations outside the selected time interval are kept.
         """
         signals: list[_Signal] = []
+        subsecond_offset = self._subsecond_offset
         self._verify_seconds_inside_recording_time(start)
         self._verify_seconds_inside_recording_time(stop)
         self._verify_seconds_coincide_with_sample_time(start)
@@ -1117,7 +1118,8 @@ class _Base(Generic[_Signal]):
                 signal._digital = signal.get_digital_slice(start, stop)
                 signals.append(signal)
         self._set_signals(signals)
-        self._shift_startdatetime(int(start))
+        # The rest of the shift is stored in the timekeeping annotations
+        self._shift_startdatetime(int(round(subsecond_offset + start, 12)))
 
     def slice_between_annotations(
         self,
@@ -1210,6 +1212,9 @@ class _Base(Generic[_Signal]):
         keep_all_annotations: bool,
     ) -> _Signal:
         is_timekeeping_signal = signal == self._timekeeping_signal
+        # Annotation onsets are stored relative to the starttime without microseconds
+        new_start = round(self._subsecond_offset + start, 12)
+        new_stop = round(self._subsecond_offset + stop, 12)
         annotations: list[EdfAnnotation] = []
         for data_record in signal.digital.reshape((-1, signal._bytes_per_data_record)):
             annot_dr = _EdfAnnotationsDataRecord.from_bytes(data_record.tobytes())
@@ -1218,9 +1223,9 @@ class _Base(Generic[_Signal]):
             else:
                 annotations.extend(annot_dr.annotations)
         annotations = [
-            EdfAnnotation(round(a.onset - start, 12), a.duration, a.text)
+            EdfAnnotation(round(a.onset - new_start, 12), a.duration, a.text)
             for a in annotations
-            if keep_all_annotations or start <= a.onset < stop
+            if keep_all_annotations or new_start <= a.onset < new_stop
         ]
         return _create_annotations_signal(
             annotations,
@@ -1228,7 +1233,7 @@ class _Base(Generic[_Signal]):
             data_record_duration=self.data_record_duration,
             signal_class=self._signal_class,
             with_timestamps=is_timekeeping_signal,
-            subsecond_offset=self._subsecond_offset + start - int(start),
+            subsecond_offset=round(new_start % 1, 12),
         )
 
 

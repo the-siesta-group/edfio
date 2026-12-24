@@ -869,6 +869,33 @@ def test_edf_slice_between_seconds_keeps_annotations_at_subsecond_start():
     assert [ann.onset for ann in edf.annotations] == [0, 0.2, 0.5]
 
 
+@pytest.mark.parametrize(
+    ("start", "starttime", "expected"),
+    [
+        (1, datetime.time(1, 2, 4, 600000), {"A": 0, "B": 3.9}),
+        (0.5, datetime.time(1, 2, 4, 100000), {"A": 0.5, "B": 4.4}),
+        (0.4, datetime.time(1, 2, 4), {"A": 0.6, "B": 4.5}),
+        (0, datetime.time(1, 2, 3, 600000), {"A": 1, "B": 4.9}),
+    ],
+)
+def test_edf_slice_between_seconds_with_subsecond_starttime(
+    start: float, starttime: datetime.time, expected: dict[str, float]
+):
+    edf = Edf(
+        [EdfSignal(np.arange(100), 10)],
+        starttime=datetime.time(1, 2, 3, 600000),
+        annotations=[
+            EdfAnnotation(1, None, "A"),
+            EdfAnnotation(4.9, None, "B"),
+            EdfAnnotation(start + 5, None, "C"),
+        ],
+    )
+    edf.slice_between_seconds(start, start + 5)
+    assert {ann.text: ann.onset for ann in edf.annotations} == expected
+    assert edf.starttime == starttime
+    assert edf.is_continuous
+
+
 @pytest.mark.parametrize("data_record_duration", [1 / 4, 1 / 2, 2, 4])
 def test_writing_edfplus_works_with_data_record_duration_different_from_1(
     data_record_duration: float,

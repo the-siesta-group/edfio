@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Fix shifted annotation onsets and wrong starttime after `Edf.slice_between_seconds` for recordings with a subsecond starttime ([#125](https://github.com/the-siesta-group/edfio/pull/125))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
