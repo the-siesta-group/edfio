@@ -174,10 +174,12 @@ class _EdfAnnotationsDataRecord:
             for text in tal.texts
         ]
 
-    def drop_annotations_with_text(self, text: str) -> None:
-        for tal in self.tals:
-            while text in tal.texts:
-                tal.texts.remove(text)
+    def drop_annotations_with_text(
+        self, text: str, *, keep_timekeeping: bool = False
+    ) -> None:
+        for i, tal in enumerate(self.tals):
+            num_kept = 1 if keep_timekeeping and i == 0 else 0
+            tal.texts[num_kept:] = [t for t in tal.texts[num_kept:] if t != text]
         self.tals = [tal for tal in self.tals if tal.texts]
 
 

@@ -266,6 +266,21 @@ def test_drop_annotations_with_instantiated_edf():
     assert edf.annotations == (EdfAnnotation(2, None, "B"),)
 
 
+def test_drop_annotations_without_text_keeps_timekeeping():
+    edf = Edf(
+        [EdfSignal(np.zeros(10), 1)],
+        starttime=datetime.time(1, 2, 3, 500000),
+        annotations=[
+            EdfAnnotation(1, None, ""),
+            EdfAnnotation(2, None, "B"),
+        ],
+    )
+    edf.drop_annotations("")
+    assert edf.annotations == (EdfAnnotation(2, None, "B"),)
+    assert edf.starttime == datetime.time(1, 2, 3, 500000)
+    assert edf.is_continuous
+
+
 def test_annotations_without_text_are_kept(tmp_file: Path):
     annotations = (
         EdfAnnotation(0, None, "abc"),

@@ -1008,14 +1008,14 @@ class _Base(Generic[_Signal]):
         text : str
             All annotations whose text exactly matches this parameter are removed.
         """
-        for signal in self._annotation_signals:
+        for i, signal in enumerate(self._annotation_signals):
             for data_record in signal.digital.reshape(
                 (-1, signal._bytes_per_data_record)
             ):
                 annotations = _EdfAnnotationsDataRecord.from_bytes(
                     data_record.tobytes()
                 )
-                annotations.drop_annotations_with_text(text)
+                annotations.drop_annotations_with_text(text, keep_timekeeping=i == 0)
                 data_record[:] = np.frombuffer(
                     annotations.to_bytes().ljust(len(data_record), b"\x00"),
                     dtype=np.uint8,
