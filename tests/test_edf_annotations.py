@@ -648,3 +648,30 @@ def test_is_continuous_with_invalid_annotations_raises_error():
     edf._signals[-1]._digital[:] = 0
     with pytest.raises(ValueError, match="No valid annotations"):
         edf.is_continuous
+
+
+@pytest.mark.parametrize("data_record_duration", [0.5, 1, 2])
+def test_annotations_can_be_read_and_dropped_after_changing_starttime_microseconds(
+    data_record_duration: float,
+):
+    annotations = (
+        EdfAnnotation(1, None, "A"),
+        EdfAnnotation(5, 1, "B"),
+        EdfAnnotation(9, None, "C"),
+    )
+    edf = Edf(
+        [EdfSignal(np.arange(100), 10)],
+        annotations=annotations,
+        data_record_duration=data_record_duration,
+    )
+    edf.starttime = datetime.time(1, 2, 3, 250000)
+    assert edf.annotations == annotations
+    edf.drop_annotations("B")
+    assert edf.annotations == (annotations[0], annotations[2])
+
+
+def test_changing_starttime_microseconds_of_annotation_only_file():
+    edf = Edf([], annotations=[EdfAnnotation(1, None, "A")])
+    edf.starttime = datetime.time(1, 2, 3, 250000)
+    assert edf.starttime == datetime.time(1, 2, 3, 250000)
+    assert edf.annotations == (EdfAnnotation(1, None, "A"),)

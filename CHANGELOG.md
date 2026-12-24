@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Fix missing or unreadable annotations after setting `Edf.starttime` with microseconds if the data record duration is not 1 s ([#126](https://github.com/the-siesta-group/edfio/pull/126))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
