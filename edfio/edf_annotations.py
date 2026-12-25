@@ -19,7 +19,8 @@ _ANNOTATIONS_PATTERN = re.compile(
     (?:\x14(.*?))                 # annotation texts
     \x14\x00                      # terminator
     """,
-    re.VERBOSE,
+    # annotation texts may contain line feeds
+    re.VERBOSE | re.DOTALL,
 )
 
 

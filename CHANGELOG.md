@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+- Fix `Edf.drop_signals` silently dropping nothing, or only some signals, when given a generator or other one-shot iterable ([#129](https://github.com/the-siesta-group/edfio/pull/129))
+- Fix annotations containing a line feed being lost on reading ([#129](https://github.com/the-siesta-group/edfio/pull/129))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
