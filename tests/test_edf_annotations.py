@@ -648,3 +648,17 @@ def test_is_continuous_with_invalid_annotations_raises_error():
     edf._signals[-1]._digital[:] = 0
     with pytest.raises(ValueError, match="No valid annotations"):
         edf.is_continuous
+
+
+@pytest.mark.parametrize("text", ["a\tb", "a\nb", "a\r\nb", "\nleading", "trailing\n"])
+def test_multiline_annotation_text_survives_round_trip(text: str):
+    annotations = (
+        EdfAnnotation(1, None, text),
+        EdfAnnotation(2, 0.5, "after"),
+    )
+    edf = Edf([EdfSignal(np.arange(10), 1)], annotations=annotations)
+    assert edf.annotations == annotations
+    assert read_edf(edf.to_bytes()).annotations == annotations
+
+    edf.drop_annotations("after")
+    assert edf.annotations == annotations[:1]

@@ -836,8 +836,8 @@ class _Base(Generic[_Signal]):
         drop : Iterable[int  |  str]
             The signals to drop, identified by index or label.
         """
-        if isinstance(drop, str):
-            drop = [drop]
+        # a generator would be used up by the first membership test
+        drop = [drop] if isinstance(drop, str) else list(drop)
         selected: list[_Signal] = []
         dropped: list[int | str] = []
         i = 0

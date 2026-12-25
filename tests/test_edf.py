@@ -1502,3 +1502,14 @@ def test_parametrization_check_edf(edf):
 @pytest.mark.parametrize("signal", [EdfSignal(np.arange(10), 1)])
 def test_parametrization_check_edf_signal(signal):
     pass  # pragma: no cover
+
+
+def test_drop_signals_accepts_generator():
+    edf = Edf(
+        [EdfSignal(np.arange(2), 1, label=label) for label in ["EEG 1", "EEG 2", "ECG"]]
+    )
+    edf.drop_signals(label for label in edf.labels if label.startswith("EEG"))
+    assert edf.labels == ("ECG",)
+
+    with pytest.raises(ValueError, match="No signal found"):
+        edf.drop_signals(label for label in ["EMG"])
