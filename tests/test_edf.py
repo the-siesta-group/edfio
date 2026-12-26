@@ -251,6 +251,19 @@ def test_read_write_roundtrip(tmp_file: Path):
     assert tmp_file.read_bytes() == EDF_FILE.read_bytes()
 
 
+def test_write_read_strided_digital_signals(tmp_file: Path):
+    samples = np.array(
+        [_Context.digital_range, (-1, 0), (1, -2), (3, -4)],
+        dtype=EdfSignal._digital_dtype,
+    )
+    channels = [samples[:, 0], samples[::-1, 1]]
+    edf = Edf([EdfSignal.from_digital(channel, 2) for channel in channels])
+    edf.write(tmp_file)
+
+    loaded = read_edf(tmp_file)
+    np.testing.assert_array_equal([s.digital for s in loaded.signals], channels)
+
+
 @pytest.mark.parametrize("data_record_duration", [0.5, 1, 2.5, 5])
 def test_write_read_roundtrip(tmp_file: Path, data_record_duration: float):
     signals = [
