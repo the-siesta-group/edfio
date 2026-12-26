@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Support writing signals created with `from_digital` from non-contiguous arrays, such as individual columns of a multichannel recording ([#131](https://github.com/the-siesta-group/edfio/pull/131))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed

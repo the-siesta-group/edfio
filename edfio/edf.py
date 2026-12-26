@@ -390,7 +390,7 @@ class _Base(Generic[_Signal]):
             )
         return tuple(signals)
 
-    def write(self, target: Path | str | io.BufferedWriter | io.BytesIO) -> None:  # noqa: PLR0912
+    def write(self, target: Path | str | io.BufferedWriter | io.BytesIO) -> None:
         """
         Write an Edf to a file or file-like object.
 
@@ -422,15 +422,11 @@ class _Base(Generic[_Signal]):
         starts = ends - lens
         data_record = np.empty((num_data_records, sum(lens)), dtype=np.uint8)
         for signal, start, end in zip(self._signals, starts, ends):
-            if self._signal_class is EdfSignal or signal.label == "BDF Annotations":
-                data = signal.digital.view(np.uint8).reshape(num_data_records, -1)
-            else:
-                data = (
-                    signal.digital.view(np.uint8)
-                    .reshape(-1, 4)[:, :3]
-                    .reshape(num_data_records, -1)
-                )
-            data_record[:, start:end] = data
+            # from_digital accepts strided views, e.g. a column of a channel matrix.
+            data = np.ascontiguousarray(signal.digital).view(np.uint8)
+            if self._signal_class is BdfSignal and not signal._is_annotation_signal:
+                data = data.reshape(-1, 4)[:, :3]
+            data_record[:, start:end] = data.reshape(num_data_records, -1)
         if isinstance(target, str):
             target = Path(target)
         if isinstance(target, io.BufferedWriter):
