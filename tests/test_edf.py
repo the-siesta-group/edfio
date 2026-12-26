@@ -1086,6 +1086,32 @@ def test_update_data_record_duration():
     assert edf.num_data_records == 100
 
 
+@pytest.mark.parametrize(
+    ("method", "length", "old_duration", "new_duration", "expected_records"),
+    [
+        ("truncate", 1700, 1, 0.17, 100),
+        ("pad", 2100, 1, 0.7, 30),
+        ("strict", 30, 0.1, 0.3, 1),
+        ("strict", 2900, 1, 0.29, 100),
+        ("strict", 105, 0.07, 0.15, 7),
+    ],
+)
+def test_update_data_record_duration_preserves_exact_fit(
+    method: Literal["strict", "pad", "truncate"],
+    length: int,
+    old_duration: float,
+    new_duration: float,
+    expected_records: int,
+):
+    edf = Edf([EdfSignal(np.arange(length), 100)], data_record_duration=old_duration)
+    original = edf.signals[0].digital.copy()
+    edf = read_edf(edf.to_bytes())
+    edf.update_data_record_duration(new_duration, method=method)
+    edf = read_edf(edf.to_bytes())
+    assert edf.num_data_records == expected_records
+    np.testing.assert_array_equal(edf.signals[0].digital, original)
+
+
 def test_update_data_record_duration_method_pad_with_zero():
     edf = Edf(
         [EdfSignal(np.arange(100), 10, physical_range=(0, 99), digital_range=(-50, 49))]

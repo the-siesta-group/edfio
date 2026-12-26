@@ -11,7 +11,7 @@ import warnings
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
-from math import ceil, floor
+from math import ceil
 from pathlib import Path
 from typing import ClassVar, Generic, Literal, TypeVar, Union
 
@@ -684,7 +684,9 @@ class _Base(Generic[_Signal]):
             )
         for signal in self.signals:
             spr = signal.sampling_frequency * data_record_duration
-            if spr % 1:
+            # Both the sampling frequency read from the header and its product
+            # with the new duration can have floating-point rounding errors.
+            if not math.isclose(spr, round(spr), rel_tol=1e-15):
                 raise ValueError(
                     f"Cannot set data record duration to {data_record_duration}: Incompatible sampling frequency {signal.sampling_frequency} Hz"
                 )
@@ -708,19 +710,19 @@ class _Base(Generic[_Signal]):
     def _pad_or_truncate_signals(
         self, data_record_duration: float, method: Literal["strict", "pad", "truncate"]
     ) -> int:
+        # All signals span the same duration. Count whole records in samples
+        # to avoid rounding an exact fit up or down by an entire record.
+        signal = self.signals[0]
+        samples_per_record = round(signal.sampling_frequency * data_record_duration)
+        num_records, remainder = divmod(signal._num_samples, samples_per_record)
+        if not remainder:
+            return num_records
         if method == "pad":
-            new_duration = (
-                ceil(self.duration / data_record_duration) * data_record_duration
-            )
-            self._pad_or_truncate_data(new_duration)
-            return round(new_duration / data_record_duration)
-        if method == "truncate":
-            new_duration = (
-                floor(self.duration / data_record_duration) * data_record_duration
-            )
-            self._pad_or_truncate_data(new_duration)
-            return round(new_duration / data_record_duration)
-        return _calculate_num_data_records(self.duration, data_record_duration)
+            num_records += 1
+        elif method != "truncate":
+            return _calculate_num_data_records(self.duration, data_record_duration)
+        self._pad_or_truncate_data(num_records * data_record_duration)
+        return num_records
 
     def _update_record_duration_in_annotation_signals(
         self, data_record_duration: float, num_data_records: int
