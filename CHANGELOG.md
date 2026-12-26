@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Prevent `update_data_record_duration` from dropping or adding a record or rejecting a compatible duration due to floating-point rounding ([#130](https://github.com/the-siesta-group/edfio/pull/130))
+
 ## [0.4.18] - 2026-10-01
 
 ### Fixed
